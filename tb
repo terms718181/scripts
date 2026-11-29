@@ -101,21 +101,10 @@ local function v(id)
     return CFG[id]
 end
 
-local SNAP_KEYS = {}
-for k in pairs(CFG) do SNAP_KEYS[#SNAP_KEYS + 1] = k end
-
-local cfgSnap, cfgSnapAt = nil, 0
-local CFG_SNAP_TTL = 0.2
-
-local function cfg(id)
-    local now = tick()
-    if not cfgSnap or now - cfgSnapAt > CFG_SNAP_TTL then
-        cfgSnap = {}
-        for _, k in ipairs(SNAP_KEYS) do cfgSnap[k] = v(k) end
-        cfgSnapAt = now
-    end
-    return cfgSnap[id]
-end
+-- straight read, no memo. Caching the settings cost a tick() on every read
+-- and made a toggle take up to 200ms to reach the loop that uses it, which is
+-- felt directly when the trigger key or a visual switch is flipped
+local cfg = v
 
 local UIS = nil
 pcall(function() UIS = game:GetService("UserInputService") end)
@@ -296,18 +285,6 @@ function WL.sync()
             if v then WL.vis[m.to] = v end
         end
     end
-end
-
--- reuse the stored target's rootName when resolving a selection's root
-local function selRoot(ch, t)
-    local h = t and t.hrp
-    if h then
-        local ok, alive = pcall(function() return h.Parent ~= nil end)
-        if ok and alive then return h end
-    end
-    h = ch:FindFirstChild(t and t.rootName or "HumanoidRootPart")
-    if t then t.hrp = h end
-    return h
 end
 
 local function pruneSel()
@@ -721,6 +698,13 @@ local function closestSelected(cx, cy)
     return best
 end
 
+-- one shared reader. This used to be a fresh closure per target per scan,
+-- which is an allocation for every player on every frame
+local function readPos(h) return h.Position end
+
+-- true while the instance is still in the tree (cheap, no closure)
+local function instAlive(x) return x.Parent ~= nil end
+
 local function findClosest(cx, cy, localPos, ignoreSel, noCap, allowWl)
     local best, bestDist = nil, 9e9
     local maxd = noCap and 0 or wepCap()
@@ -730,7 +714,7 @@ local function findClosest(cx, cy, localPos, ignoreSel, noCap, allowWl)
     for _, t in ipairs(collectTargets()) do
         local hrp = t.hrp
         if hrp then
-            local okPos, pos = pcall(function() return hrp.Position end)
+            local okPos, pos = pcall(readPos, hrp)
             if okPos and pos and (pos.X ~= 0 or pos.Y ~= 0 or pos.Z ~= 0) and pos ~= localPos
                 and (maxd <= 0 or dist3(localPos, pos) <= maxd)
                 and (not wlCheck or not WL.has(t))
@@ -831,9 +815,8 @@ end
 -- Roblox chat box still reads as pressed and would pick or drop a target mid
 -- message. chat focus cannot be read on this executor (GuiService
 -- .SelectedObject, UIS:GetFocusedTextBox and the chat TextBox all read nil),
--- so the pause follows the ways the box gets opened: "/" from the keyboard,
--- and a click on the strip along the top left where the chat bar sits.
--- enter, escape or a click anywhere else ends it again
+-- so the pause follows the way the box gets opened: "/" from the keyboard.
+-- enter or escape ends it again
 -- ---------------------------------------------------------------------
 local PAUSED = false
 local pauseAuto = false
@@ -848,7 +831,7 @@ local function pauseTick()
     if not cfg("tb_autopause") then
         pauseAuto = false
     -- typing a message is not a frame accurate event: polling the chat keys on
-    -- every heartbeat put four key reads and a mouse read in front of the shot.
+    -- every heartbeat put four key reads in front of the shot.
     -- while paused it still asks every frame, so leaving chat stays instant
     elseif PAUSED or now - pausePollAt >= 0.03 then
         pausePollAt = now
@@ -857,17 +840,6 @@ local function pauseTick()
         local slash = vkHeld(0xBF)
         if slash and not autoPrev.slash then pauseAuto = true end
         autoPrev.slash = slash
-
-        -- clicking the chat bar is the other way in. a click anywhere else
-        -- means chat is not what was clicked, so that ends the pause. the
-        -- trigger's own shots are ignored, or aiming at the top of the screen
-        -- would freeze the script mid fight
-        local mx, my = cursorPos()
-        local lmb = vkHeld(0x01)
-        if lmb and not autoPrev.lmb and (now - lastFireAt) > 0.2 then
-            pauseAuto = mx <= 380 and my <= 42
-        end
-        autoPrev.lmb = lmb
 
         -- enter sends, escape closes: either way the chat box is gone
         local enter, esc = vkHeld(0x0D), vkHeld(0x1B)
@@ -1019,15 +991,19 @@ local function step()
     pruneSel()
 
     local localPos = localRootPos()
-    local closest0 = findClosest(cx, cy, localPos, true)
     local selH = CFG.tb_selkey ~= 0 and vkHeld(CFG.tb_selkey)
     local unselH = CFG.tb_unselkey ~= 0 and vkHeld(CFG.tb_unselkey)
-    if selH and not prevSelKey and closest0 then
-        if SELECTED[selKey(closest0)] then
-            remSel(closest0)
-        elseif not WL.has(closest0) then
-            -- whitelist wins: a spared player is never also a sticky pick
-            addSel(closest0)
+    if selH and not prevSelKey then
+        -- scanned only on the frame the key goes down. this was a full player
+        -- scan every frame whose result nothing else read
+        local closest0 = findClosest(cx, cy, localPos, true)
+        if closest0 then
+            if SELECTED[selKey(closest0)] then
+                remSel(closest0)
+            elseif not WL.has(closest0) then
+                -- whitelist wins: a spared player is never also a sticky pick
+                addSel(closest0)
+            end
         end
     end
     -- the unselect key drops the picked body nearest the cursor
@@ -1776,7 +1752,7 @@ local function updateESP()
         local ch = t.character
         local inTree = false
         if ch then
-            local okTree, live = pcall(function() return ch.Parent ~= nil end)
+            local okTree, live = pcall(instAlive, ch)
             inTree = okTree and live == true
         end
         local pos = inTree and gmRootPos(ch) or nil
@@ -1882,6 +1858,9 @@ function WL.draw()
     local maxDist = tonumber(cfg("tb_wldist")) or 1000
     local wantBox = on and cfg("tb_wlbox") == true
     local wantName = on and cfg("tb_wlname") == true
+    -- the camera lens is the same for every marker, so it is read once here
+    -- instead of once per whitelisted player
+    local lensAll = on and lensInfo() or nil
     local seen = {}
     for key, t in pairs(WL.list) do
         local ch = t.character
@@ -1908,7 +1887,7 @@ function WL.draw()
                 WL.vis[key] = v
             end
             -- the same box your target visuals draw, only teal
-            local lens = lensInfo()
+            local lens = lensAll
             local bh, bw = 34, 34 * 0.45
             if lens then
                 local d = dist3(cam.Position, pos)
@@ -3859,6 +3838,13 @@ local function buildGamesense()
         end
 
         local Win = Lib:Window({ CloseBind = Enum.KeyCode.Insert })
+        -- the window is opened just after this block runs, not by the library.
+        -- it is created Visible with alpha 0 and a fade-in, and a
+        -- plain SetVisible(false) starts a fade *out* from alpha 1 - which is
+        -- the menu flashing on screen for a moment at every execution. the
+        -- second argument is the library's own Instant path: it skips the fade
+        -- and leaves the window not drawn at all
+        pcall(function() Win:SetVisible(false, true) end)
         pcall(function() Lib.UI.CloseBind = closeKeyName(CFG.menuKey or 0x08) or "Insert" end)
 
         -- the library runs a generated rainbow image along the top edge of its
@@ -4097,7 +4083,9 @@ local function buildGamesense()
             -- the gamesense buttons confirm destructive actions themselves
             confirm = function(text) warn("[tb] confirm not used by the gamesense menu: " .. tostring(text)) end,
             step = function() end,
-            setOpen = function(s) pcall(function() Win:SetVisible(s == true) end) end,
+            -- closing is instant, opening still fades in: a close that faded
+            -- would first jump the window to full alpha for one frame
+            setOpen = function(s) pcall(function() Win:SetVisible(s == true, s ~= true) end) end,
             isOpen = function() return Win.Visible == true end,
             toggle = function() pcall(function() Win:SetVisible(not Win.Visible) end) end,
             tab = function() end,
@@ -4310,6 +4298,12 @@ local okNew, m = pcall(MenuLib.new, {
     menu = okNew and m or nil
     if not menu then warn("[tb] menu init failed: " .. tostring(m)) end
 end
+
+-- ---------------------------------------------------------------
+-- The menu is built above with SetVisible(false, true) so it cannot flash on
+-- screen at execution; this is the one call that opens it.
+-- ---------------------------------------------------------------
+if menu then pcall(menu.setOpen, true) end
 
 local function refreshFiles()
     if not menu then return end
